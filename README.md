@@ -15,6 +15,7 @@
   - [Why should I use gobuildcache?](#why-should-i-use-gobuildcache)
   - [Can I use regular S3?](#can-i-use-regular-s3)
   - [Do I have to use gobuildcache with self-hosted runners in AWS and S3OZ?](#do-i-have-to-use-gobuildcache-with-self-hosted-runners-in-aws-and-s3oz)
+  - [Can I use Azure Blob Storage instead of S3?](#can-i-use-azure-blob-storage-instead-of-s3)
 
 # Overview
 `gobuildcache` implements the [gocacheprog](https://pkg.go.dev/cmd/go/internal/cacheprog) interface defined by the Go compiler over a variety of storage backends, the most important of which is S3 Express One Zone (henceforth referred to as S3OZ). Its primary purpose is to accelerate CI (both compilation and tests) for large Go repositories. You can think of it as a self-hostable and OSS version of [Depot's remote cache feature](https://depot.dev/blog/go-remote-cache).
@@ -199,6 +200,58 @@ gcloud projects add-iam-policy-binding PROJECT_ID \
 
 Or for more granular control, create a custom role with only the required permissions.
 
+### Using Azure Blob Storage
+
+```bash
+export GOBUILDCACHE_BACKEND_TYPE=azure
+export GOBUILDCACHE_AZURE_CONTAINER=$CONTAINER_NAME
+```
+
+In Azure, a **container** is the equivalent of an S3/GCS bucket. `gobuildcache`
+supports two authentication methods, checked in order:
+
+1. **Connection string** (simplest for CI). If `GOBUILDCACHE_AZURE_STORAGE_CONNECTION_STRING`
+is set it takes precedence:
+```bash
+export GOCACHEPROG=gobuildcache
+export GOBUILDCACHE_BACKEND_TYPE=azure
+export GOBUILDCACHE_AZURE_CONTAINER=$CONTAINER_NAME
+export GOBUILDCACHE_AZURE_STORAGE_CONNECTION_STRING="DefaultEndpointsProtocol=https;AccountName=...;AccountKey=...;EndpointSuffix=core.windows.net"
+go build ./...
+go test ./...
+```
+
+2. **`DefaultAzureCredential`** (managed identity, `az login`, environment
+credentials, etc.). Set `GOBUILDCACHE_AZURE_ACCOUNT` to your storage account name so
+`gobuildcache` can build the `https://<account>.blob.core.windows.net` endpoint:
+```bash
+az login  # or use a managed identity when running on Azure
+export GOCACHEPROG=gobuildcache
+export GOBUILDCACHE_BACKEND_TYPE=azure
+export GOBUILDCACHE_AZURE_CONTAINER=$CONTAINER_NAME
+export GOBUILDCACHE_AZURE_ACCOUNT=$STORAGE_ACCOUNT_NAME
+go build ./...
+go test ./...
+```
+
+#### Azure Storage Performance
+
+`gobuildcache` is highly sensitive to backend latency, so the storage account type
+matters. The closest analog to S3 Express One Zone is a **Premium Block Blob** storage
+account with **Locally-Redundant Storage (LRS)**, in the **same region** as your CI
+runners:
+
+- **Premium Block Blob** is SSD-backed and advertises single-digit-millisecond
+latency, the same order of magnitude as S3OZ. The Standard (Hot) tier has
+substantially higher latency and is not a good substitute.
+- **LRS** keeps all replicas within a single datacenter in the primary region
+(analogous to S3OZ being single-AZ). ZRS/GRS spread across zones/regions and trade
+latency for durability — avoid them for this use case.
+- Unlike S3OZ, Azure does not let you pin the account to a specific availability zone;
+LRS picks the datacenter for you, so you can only guarantee same-region (not same-AZ)
+placement. In practice **Premium Block Blob + LRS + same region** is the recommended
+and closest equivalent.
+
 ## Github Actions Example
 
 See the `examples` directory for examples of how to use `gobuildcache` in a Github Actions workflow. 
@@ -253,6 +306,31 @@ gsutil lifecycle set - gs://YOUR_BUCKET_NAME
 
 Or using the GCP Console, navigate to your bucket → Lifecycle → Add a rule → Set condition to "Age" of 7 days → Action to "Delete".
 
+### Azure Lifecycle Policy
+
+For Azure Blob Storage, configure a lifecycle management rule that deletes blobs after
+7 days. Using the Azure CLI:
+
+```bash
+az storage account management-policy create \
+    --account-name YOUR_ACCOUNT_NAME \
+    --policy '{
+      "rules": [
+        {
+          "name": "expire-build-cache",
+          "enabled": true,
+          "type": "Lifecycle",
+          "definition": {
+            "filters": {"blobTypes": ["blockBlob"]},
+            "actions": {"baseBlob": {"delete": {"daysAfterModificationGreaterThan": 7}}}
+          }
+        }
+      ]
+    }'
+```
+
+Or in the Azure Portal, navigate to your storage account → Data management → Lifecycle management → Add a rule → Delete blobs 7 days after last modification.
+
 # Preventing Cache Bloat
 
 `gobuildcache` performs zero automatic GC or trimming of the local filesystem cache or the remote cache backend. Therefore, it is recommended that you run your CI on VMs with ephemeral storage and do not persist storage between CI runs. In addition, you should ensure that your remote cache backend has a lifecycle policy configured like the one described in the previous section.
@@ -267,7 +345,7 @@ gobuildcache clear-local
 gobuildcache clear-remote
 ```
 
-The clear commands take the same flags / environment variables as the regular `gobuildcache` tool, so for example you can provide the `cache-dir` flag or `CACHE_DIR` environment variable to the `clear-local` command and the `s3-bucket` flag or `S3_BUCKET` environment variable (or `gcs-bucket`/`GCS_BUCKET` for GCS) to the `clear-remote` command.
+The clear commands take the same flags / environment variables as the regular `gobuildcache` tool, so for example you can provide the `cache-dir` flag or `CACHE_DIR` environment variable to the `clear-local` command and the `s3-bucket` flag or `S3_BUCKET` environment variable (or `gcs-bucket`/`GCS_BUCKET` for GCS, or `azure-container`/`AZURE_CONTAINER` for Azure) to the `clear-remote` command.
 
 # Configuration
 
@@ -277,7 +355,7 @@ All environment variables support both `GOBUILDCACHE_<KEY>` and `<KEY>` forms (e
 
 | Flag | Environment Variable | Default | Description |
 |------|----------------------|---------|-------------|
-| `-backend` | `GOBUILDCACHE_BACKEND_TYPE` | `disk` | Backend type: `disk`, `s3`, or `gcs` |
+| `-backend` | `GOBUILDCACHE_BACKEND_TYPE` | `disk` | Backend type: `disk`, `s3`, `gcs`, or `azure` |
 | `-lock-type` | `GOBUILDCACHE_LOCK_TYPE` | `fslock` | Locking: `fslock` or `memory` |
 | `-cache-dir` | `GOBUILDCACHE_CACHE_DIR` | `$TMPDIR/gobuildcache/cache` | Local cache directory |
 | `-lock-dir` | `GOBUILDCACHE_LOCK_DIR` | `$TMPDIR/gobuildcache/locks` | Filesystem lock directory |
@@ -285,6 +363,10 @@ All environment variables support both `GOBUILDCACHE_<KEY>` and `<KEY>` forms (e
 | `-s3-prefix` | `GOBUILDCACHE_S3_PREFIX` | (empty) | S3 key prefix |
 | `-gcs-bucket` | `GOBUILDCACHE_GCS_BUCKET` | (none) | GCS bucket name (required for GCS) |
 | `-gcs-prefix` | `GOBUILDCACHE_GCS_PREFIX` | (empty) | GCS object prefix |
+| `-azure-container` | `GOBUILDCACHE_AZURE_CONTAINER` | (none) | Azure container name (required for Azure) |
+| `-azure-prefix` | `GOBUILDCACHE_AZURE_PREFIX` | (empty) | Azure blob prefix |
+| (env var only) | `GOBUILDCACHE_AZURE_ACCOUNT` | (none) | Azure storage account name (used with `DefaultAzureCredential`) |
+| (env var only) | `GOBUILDCACHE_AZURE_STORAGE_CONNECTION_STRING` | (none) | Azure connection string (takes precedence over `AZURE_ACCOUNT`) |
 | `-debug` | `GOBUILDCACHE_DEBUG` | `false` | Enable debug logging |
 | `-stats` | `GOBUILDCACHE_PRINT_STATS` | `false` | Print cache statistics on exit |
 | `-read-only` | `GOBUILDCACHE_READ_ONLY` | `false` | Read-only mode: allow cache reads but skip writes |
@@ -439,3 +521,16 @@ Yes! `gobuildcache` supports Google Cloud Storage (GCS) as a backend. GCS is a g
 - **Write latency**: GCS write latency may be higher than S3OZ, but since `gobuildcache` performs writes asynchronously, this typically doesn't impact build performance significantly.
 
 **Recommendation**: If you're using GCP and want performance closer to S3OZ, use GCS Regional Standard buckets with Anywhere Cache enabled in the same zone as your CI runners. This provides excellent read performance while maintaining better durability than single-AZ storage.
+
+## Can I use Azure Blob Storage instead of S3?
+
+Yes! `gobuildcache` supports Azure Blob Storage as a backend, which is a good option if your CI runs on Azure infrastructure.
+
+**Performance Considerations:**
+
+- **Premium Block Blob + LRS** (Recommended): The closest analog to S3 Express One Zone is a Premium Block Blob storage account using Locally-Redundant Storage (LRS), in the same region as your CI runners. Premium Block Blob is SSD-backed and advertises single-digit-millisecond latency, comparable to S3OZ.
+- **Standard (Hot) tier**: Has substantially higher latency and is not a good substitute for S3OZ.
+- **Availability zones**: Unlike S3OZ, Azure does not let you pin a storage account to a specific availability zone — LRS chooses the datacenter for you, so you can only guarantee same-region (not same-AZ) placement.
+- **Write latency**: Since `gobuildcache` performs writes asynchronously, backend write latency typically doesn't impact build performance significantly.
+
+**Recommendation**: Use a Premium Block Blob account with LRS in the same region as your CI runners. See [Using Azure Blob Storage](#using-azure-blob-storage) for authentication and configuration details.
