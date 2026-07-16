@@ -207,5 +207,3 @@ func (a *Azure) actionIDToKey(actionID []byte) string {
 	}
 	return hexID
 }
-
-var _ Backend = (*Azure)(nil)
