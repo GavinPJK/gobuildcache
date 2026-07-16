@@ -234,23 +234,26 @@ go build ./...
 go test ./...
 ```
 
-#### Azure Storage Performance
+#### Azure Credentials Permissions
 
-`gobuildcache` is highly sensitive to backend latency, so the storage account type
-matters. The closest analog to S3 Express One Zone is a **Premium Block Blob** storage
-account with **Locally-Redundant Storage (LRS)**, in the **same region** as your CI
-runners:
+When authenticating with a **connection string**, the embedded account key already
+grants full data-plane access, so no additional role assignment is required.
 
-- **Premium Block Blob** is SSD-backed and advertises single-digit-millisecond
-latency, the same order of magnitude as S3OZ. The Standard (Hot) tier has
-substantially higher latency and is not a good substitute.
-- **LRS** keeps all replicas within a single datacenter in the primary region
-(analogous to S3OZ being single-AZ). ZRS/GRS spread across zones/regions and trade
-latency for durability — avoid them for this use case.
-- Unlike S3OZ, Azure does not let you pin the account to a specific availability zone;
-LRS picks the datacenter for you, so you can only guarantee same-region (not same-AZ)
-placement. In practice **Premium Block Blob + LRS + same region** is the recommended
-and closest equivalent.
+When using **`DefaultAzureCredential`** (managed identity, service principal, or
+`az login`), the identity needs a role that allows reading, writing, deleting, and
+listing blobs on the container. The built-in **Storage Blob Data Contributor** role
+covers every operation `gobuildcache` performs (upload cache objects, download cache
+objects, delete objects and list them for clearing). Grant it with the Azure CLI:
+
+```bash
+az role assignment create \
+    --assignee "$PRINCIPAL_ID" \
+    --role "Storage Blob Data Contributor" \
+    --scope "/subscriptions/$SUBSCRIPTION_ID/resourceGroups/$RESOURCE_GROUP/providers/Microsoft.Storage/storageAccounts/$STORAGE_ACCOUNT"
+```
+
+For more granular control, scope the assignment to the individual container rather than
+the whole storage account.
 
 ## Github Actions Example
 
@@ -390,6 +393,7 @@ graph TB
     GBC -->|3. GET/PUT| Backend{Backend Type}
     Backend --> S3OZ[S3 Express One Zone]
     Backend --> GCS[Google Cloud Storage]
+    Backend --> Azure[Azure Blob Storage]
 ```
 
 ## Processing `GET` commands
@@ -495,10 +499,11 @@ Yes, but the latency of regular S3 is 10-20x higher than S3OZ, which undermines 
 
 ## Do I have to use `gobuildcache` with self-hosted runners in AWS and S3OZ?
 
-No, you can use `gobuildcache` any way you want as long as the `gobuildcache` binary can reach the remote storage backend. For example, you could run it on your laptop and use regular S3, R2, Tigris, or Google Cloud Storage as the remote object storage solution. However, `gobuildcache` works best when the latency of remote backend operations (`GET` and `PUT`) is low, so for best performance we recommend:
+No, you can use `gobuildcache` any way you want as long as the `gobuildcache` binary can reach the remote storage backend. For example, you could run it on your laptop and use regular S3, R2, Tigris, Google Cloud Storage or Azure Blob Storage as the remote object storage solution. However, `gobuildcache` works best when the latency of remote backend operations (`GET` and `PUT`) is low, so for best performance we recommend:
 
 - **AWS**: Self-hosted CI running in AWS targeting a S3OZ bucket in the same region (and ideally same availability zone) as your CI runners
 - **GCP**: Self-hosted CI running in GCP targeting a GCS Regional Standard bucket in the same region as your CI runners. For even better performance, consider enabling [GCS Anywhere Cache](https://cloud.google.com/storage/docs/anywhere-cache) to get zonal read caching.
+- **Azure**: Self-hosted CI running in Azure targeting a Premium Block Blob storage account with LRS in the same region as your CI runners
 
 ## Can I use Google Cloud Storage instead of S3?
 
@@ -524,13 +529,11 @@ Yes! `gobuildcache` supports Google Cloud Storage (GCS) as a backend. GCS is a g
 
 ## Can I use Azure Blob Storage instead of S3?
 
-Yes! `gobuildcache` supports Azure Blob Storage as a backend, which is a good option if your CI runs on Azure infrastructure.
+(Also) Yes! `gobuildcache` supports Azure Blob Storage as a backend, which is a good option if your CI runs on Azure infrastructure.
 
 **Performance Considerations:**
 
-- **Premium Block Blob + LRS** (Recommended): The closest analog to S3 Express One Zone is a Premium Block Blob storage account using Locally-Redundant Storage (LRS), in the same region as your CI runners. Premium Block Blob is SSD-backed and advertises single-digit-millisecond latency, comparable to S3OZ.
-- **Standard (Hot) tier**: Has substantially higher latency and is not a good substitute for S3OZ.
-- **Availability zones**: Unlike S3OZ, Azure does not let you pin a storage account to a specific availability zone — LRS chooses the datacenter for you, so you can only guarantee same-region (not same-AZ) placement.
-- **Write latency**: Since `gobuildcache` performs writes asynchronously, backend write latency typically doesn't impact build performance significantly.
+- **Premium Block Blob + LRS with a Private Endpoint** (Recommended): The closest analog to S3 Express One Zone is a Premium Block Blob storage account (the `BlockBlobStorage` kind) using Locally-Redundant Storage (LRS), in the same region as your CI runners. Premium Block Blob is SSD-backed and advertises single-digit-millisecond latency, comparable to S3OZ, and its lower per-transaction pricing suits a busy CI cache.
+- **Leave hierarchical namespace (ADLS Gen2) and BlobFuse off**: a flat namespace is fine for content-addressed keys, and `gobuildcache` talks to the Blob REST API directly rather than through a FUSE mount.
 
-**Recommendation**: Use a Premium Block Blob account with LRS in the same region as your CI runners. See [Using Azure Blob Storage](#using-azure-blob-storage) for authentication and configuration details.
+**Recommendation**: Use a Premium Block Blob account with LRS in the same region as your CI runners, ideally reached over a Private Endpoint.

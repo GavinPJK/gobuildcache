@@ -15,7 +15,11 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 )
 
-// AzureConfig holds configuration for the Azure Blob Storage backend.
+// AzureConfig holds Azure-specific configuration for the Azure Blob Storage backend.
+// These are resolved from environment variables in main.go using the
+// GOBUILDCACHE_-prefixed convention (see resolveAzureConfig), allowing users to
+// provide Azure credentials without polluting the environment for other processes
+// (e.g., test binaries spawned by go test).
 type AzureConfig struct {
 	// Account is the storage account name, used to build the service endpoint
 	// (https://<account>.blob.core.windows.net) when no connection string is set.
